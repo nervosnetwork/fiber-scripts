@@ -360,6 +360,202 @@ fn test_funding_lock_rejects_malformed_witness_prefix() {
     );
 }
 
+fn compute_funding_sighash_v1_message(
+    tx: &TransactionView,
+    sighash_mode: u8,
+    output_count: u8,
+) -> [u8; 32] {
+    let raw = tx.data().raw();
+    let input0 = raw.inputs().get(0).expect("input 0");
+    let mut preimage = Vec::new();
+    preimage.extend_from_slice(b"fiber-funding-sighash-v1");
+    preimage.push(sighash_mode);
+    preimage.push(output_count);
+    preimage.extend_from_slice(input0.as_slice());
+    for i in 0..usize::from(output_count) {
+        let output = raw.outputs().get(i).expect("output");
+        let output_data = raw.outputs_data().get(i).expect("output_data");
+        let data_bytes = output_data.raw_data();
+        preimage.extend_from_slice(output.as_slice());
+        preimage.extend_from_slice(&(data_bytes.len() as u32).to_le_bytes());
+        preimage.extend_from_slice(&data_bytes);
+    }
+    blake2b_256(&preimage)
+}
+
+#[test]
+fn test_funding_lock_sighash_v1_allows_appending_fee_input_and_change() {
+    let mut fixture = setup_funding_lock();
+    let always_success_out_point = fixture.context.deploy_cell(ALWAYS_SUCCESS.clone());
+    let always_success_lock = fixture
+        .context
+        .build_script(&always_success_out_point, Bytes::new())
+        .expect("always success script");
+    let always_success_dep = CellDep::new_builder()
+        .out_point(always_success_out_point)
+        .build();
+
+    let base_tx = build_funding_tx(
+        &mut fixture.context,
+        &fixture.lock_script,
+        fixture.cell_deps.clone(),
+        1,
+    );
+    let message = compute_funding_sighash_v1_message(&base_tx, 0x01, 1);
+    let signature = multisig(
+        fixture.sec_key_1,
+        fixture.sec_key_2,
+        fixture.key_agg_ctx.clone(),
+        message,
+    );
+    let witness = [
+        EMPTY_WITNESS_ARGS.to_vec(),
+        fixture.x_only_pubkey.to_vec(),
+        signature,
+        vec![0x01, 0x01],
+    ]
+    .concat();
+
+    // Base tx with 114B sighash v1 witness passes.
+    let signed_base = base_tx
+        .clone()
+        .as_advanced_builder()
+        .witness(witness.clone().pack())
+        .build();
+    fixture
+        .context
+        .verify_tx(&signed_base, MAX_CYCLES)
+        .expect("sighash v1 base tx should pass");
+
+    // Append an extra fee input + change output WITHOUT re-signing funding-lock!
+    let fee_cell_op = fixture.context.create_cell(
+        CellOutput::new_builder()
+            .capacity(500u64.pack())
+            .lock(always_success_lock.clone())
+            .build(),
+        Bytes::new(),
+    );
+    let funded_tx = signed_base
+        .as_advanced_builder()
+        .cell_dep(always_success_dep)
+        .input(
+            CellInput::new_builder()
+                .previous_output(fee_cell_op)
+                .build(),
+        )
+        .output(
+            CellOutput::new_builder()
+                .capacity(450u64.pack())
+                .lock(always_success_lock.clone())
+                .build(),
+        )
+        .output_data(Bytes::new().pack())
+        .witness(Bytes::new().pack())
+        .build();
+    fixture
+        .context
+        .verify_tx(&funded_tx, MAX_CYCLES)
+        .expect("sighash v1 tx with appended fee input and change should pass");
+
+    // Mutating output[0] capacity must fail with AuthError (8).
+    let mut bad_outputs: Vec<CellOutput> = funded_tx.outputs().into_iter().collect();
+    bad_outputs[0] = bad_outputs[0]
+        .clone()
+        .as_builder()
+        .capacity(999u64.pack())
+        .build();
+    let tampered_output0 = funded_tx
+        .clone()
+        .as_advanced_builder()
+        .set_outputs(bad_outputs)
+        .build();
+    assert_script_error_code(
+        &fixture.context,
+        &tampered_output0,
+        110,
+        "sighash v1 tampered output[0]",
+    );
+
+    // Mutating output_data[0] must fail with ckb-auth error 110.
+    let tampered_data0 = funded_tx
+        .as_advanced_builder()
+        .set_outputs_data(vec![Bytes::from_static(&[1u8]).pack(), Bytes::new().pack()])
+        .build();
+    assert_script_error_code(
+        &fixture.context,
+        &tampered_data0,
+        110,
+        "sighash v1 tampered output_data[0]",
+    );
+}
+
+#[test]
+fn test_funding_lock_sighash_v1_rejects_invalid_mode_count_and_cross_mode_replay() {
+    let mut fixture = setup_funding_lock();
+    let tx = build_funding_tx(
+        &mut fixture.context,
+        &fixture.lock_script,
+        fixture.cell_deps.clone(),
+        1,
+    );
+
+    // Invalid sighash_mode (0x02) -> InvalidSighashMode (9).
+    let bad_mode_witness = [
+        EMPTY_WITNESS_ARGS.to_vec(),
+        fixture.x_only_pubkey.to_vec(),
+        vec![0u8; 64],
+        vec![0x02, 0x01],
+    ]
+    .concat();
+    let bad_mode_tx = tx
+        .clone()
+        .as_advanced_builder()
+        .witness(bad_mode_witness.pack())
+        .build();
+    assert_script_error_code(&fixture.context, &bad_mode_tx, 9, "invalid sighash mode");
+
+    // Invalid output_count (0x00) -> InvalidOutputCount (10).
+    let bad_count_witness = [
+        EMPTY_WITNESS_ARGS.to_vec(),
+        fixture.x_only_pubkey.to_vec(),
+        vec![0u8; 64],
+        vec![0x01, 0x00],
+    ]
+    .concat();
+    let bad_count_tx = tx
+        .clone()
+        .as_advanced_builder()
+        .witness(bad_count_witness.pack())
+        .build();
+    assert_script_error_code(&fixture.context, &bad_count_tx, 10, "invalid output count");
+
+    // Cross-mode replay: legacy 112B signature replayed with [0x01, 0x01] -> AuthError (8).
+    let legacy_msg = compute_tx_message(&tx);
+    let legacy_sig = multisig(
+        fixture.sec_key_1,
+        fixture.sec_key_2,
+        fixture.key_agg_ctx.clone(),
+        legacy_msg,
+    );
+    let replayed_witness = [
+        EMPTY_WITNESS_ARGS.to_vec(),
+        fixture.x_only_pubkey.to_vec(),
+        legacy_sig,
+        vec![0x01, 0x01],
+    ]
+    .concat();
+    let replayed_tx = tx
+        .as_advanced_builder()
+        .witness(replayed_witness.pack())
+        .build();
+    assert_script_error_code(
+        &fixture.context,
+        &replayed_tx,
+        110,
+        "cross-mode legacy->v1 replay",
+    );
+}
+
 #[test]
 fn test_funding_lock_rejects_wrong_signature() {
     let mut fixture = setup_funding_lock();
